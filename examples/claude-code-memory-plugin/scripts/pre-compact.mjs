@@ -4,8 +4,10 @@
  * PreCompact Hook for Claude Code.
  *
  * Fires before CC rewrites the transcript via /compact (manual or auto).
- * We only commit the persistent OV session so pending messages become an
- * archive before the transcript is mutated. PreCompact has no
+ * The turn in progress has not reached its Stop hook, so its turns may be
+ * only in the transcript. Capture them first, then commit the persistent OV
+ * session so pending messages become an archive before the transcript is
+ * mutated. PreCompact has no
  * additionalContext output (platform-verified), so injection happens later
  * in session-start.mjs when source="compact".
  */
@@ -13,6 +15,7 @@
 import { isPluginEnabled, loadConfig } from "./config.mjs";
 import { createLogger } from "./debug-log.mjs";
 import { commitSession, deriveOvSessionId, makeFetchJSON } from "./lib/ov-session.mjs";
+import { captureNow } from "./lib/capture-now.mjs";
 import { runHookStage } from "./shared/agent-hook-runtime.mjs";
 
 if (!isPluginEnabled()) {
@@ -35,7 +38,7 @@ runHookStage({
   gates: { enabled: (cfg) => cfg.autoCapture },
   envelope: approve,
   onSkip: (reason) => log("skip", { reason }),
-}, async ({ sessionId }) => {
+}, async ({ sessionId, input }) => {
   if (!sessionId) {
     log("skip", { reason: "no session_id" });
     return;
@@ -47,6 +50,9 @@ runHookStage({
     logError("health_check", "server unreachable");
     return;
   }
+
+  const captured = await captureNow(input);
+  log("capture", { ovSessionId, captured: Boolean(captured?.systemMessage) });
 
   const res = await commitSession(fetchJSON, ovSessionId);
   log("commit", {

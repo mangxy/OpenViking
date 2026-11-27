@@ -161,8 +161,35 @@ function formatTurnsAsText(turns) {
 // Persistent-session capture
 // ---------------------------------------------------------------------------
 
-async function pushTurnsToOv(ovSessionId, turns, peerId = "", cfg = {}) {
-  const payloads = [];
+// Rough token count, for block sizing only: one per CJK character, a quarter
+// per other character. Lands within a few percent of the server's own count.
+function estimateTokens(payload) {
+  const text = JSON.stringify(payload);
+  let cjk = 0;
+  for (const ch of text) {
+    if (ch.charCodeAt(0) > 0x2e7f) cjk++;
+  }
+  return Math.ceil(cjk + (text.length - cjk) / 4);
+}
+
+/**
+ * Push turns into the persistent session in blocks of about `blockTokens`.
+ *
+ * A turn that runs for hours reaches no Stop hook, so when it does end the
+ * increment can be many times the commit threshold. Sent in one go it becomes
+ * a single oversized archive; cut into blocks, each full one is its own
+ * archive. Every `turn` carries its `index` among all extracted turns, and
+ * `onBlock` runs after a block has landed with the cursor position it reaches.
+ */
+async function pushTurnsToOv(
+  ovSessionId,
+  turns,
+  peerId = "",
+  cfg = {},
+  { blockTokens = 0, onBlock } = {},
+) {
+  const blocks = [];
+  let block = { payloads: [], tokens: 0, endIndex: 0 };
   for (const turn of turns) {
     // Send structured parts: tool calls/results are dedicated `tool` parts, not
     // inlined into content, so the server can process them separately.
@@ -172,18 +199,35 @@ async function pushTurnsToOv(ovSessionId, turns, peerId = "", cfg = {}) {
 
     const payload = { role: turn.role, parts };
     if (peerId) payload.peer_id = peerId;
-    payloads.push(payload);
+    block.payloads.push(payload);
+    block.tokens += estimateTokens(payload);
+    block.endIndex = turn.index + 1;
+    if (blockTokens > 0 && block.tokens >= blockTokens) {
+      blocks.push(block);
+      block = { payloads: [], tokens: 0, endIndex: 0 };
+    }
   }
-  const res = await sendSessionMessages(fetchJSON, ovSessionId, payloads, {
-    enqueueOnRetryable: true,
-  });
-  return {
-    ok: res.sent,
-    queued: res.queued,
-    failed: res.failed,
-    enqueueFailed: res.enqueueFailed,
-    lastError: res.lastError,
-  };
+  if (block.payloads.length > 0) blocks.push(block);
+
+  const total = { ok: 0, queued: 0, failed: 0, enqueueFailed: 0, lastError: null };
+  const unsentAfter = (i) => blocks.slice(i).reduce((sum, b) => sum + b.payloads.length, 0);
+  for (let i = 0; i < blocks.length; i++) {
+    const res = await sendSessionMessages(fetchJSON, ovSessionId, blocks[i].payloads, {
+      enqueueOnRetryable: true,
+    });
+    total.ok += res.sent;
+    total.queued += res.queued;
+    if (res.lastError) total.lastError = res.lastError;
+    if (res.failed > 0 || res.enqueueFailed > 0) {
+      // Later blocks were never attempted; count them with this one so the
+      // caller sees the same shape a single send would have returned.
+      total.failed += res.failed + unsentAfter(i + 1);
+      total.enqueueFailed += res.enqueueFailed;
+      return total;
+    }
+    if (onBlock) await onBlock(blocks[i]);
+  }
+  return total;
 }
 
 async function enqueueTurnsToPending(ovSessionId, turns, peerId = "", cfg = {}) {
@@ -246,7 +290,11 @@ async function main({ cfg, input, cwd }) {
 
   const state = await loadState(sessionId);
   await reconcileKnownFailedCapture(cfg, sessionId, ovSessionId, state);
-  const newTurns = allTurns.slice(state.capturedTurnCount);
+  // Each new turn keeps its position among all turns: that, not its place in
+  // the filtered list, is what the cursor is advanced to.
+  const newTurns = allTurns
+    .slice(state.capturedTurnCount)
+    .map((turn, offset) => ({ ...turn, index: state.capturedTurnCount + offset }));
   const captureTurns = cfg.captureAssistantTurns
     ? newTurns
     : newTurns.filter(turn => turn.role === "user");
@@ -315,6 +363,8 @@ async function main({ cfg, input, cwd }) {
     combinedLength: combined.length,
   });
 
+  // Full blocks are committed while sending, before the tail is measured.
+  const blockCommits = { committed: false, count: 0, traceId: "" };
   const health = await fetchJSON("/health");
   let result;
   if (health.ok) {
@@ -325,7 +375,28 @@ async function main({ cfg, input, cwd }) {
     } catch (err) {
       logError("pending-replay", err);
     }
-    result = await pushTurnsToOv(ovSessionId, captureTurns, effectivePeer.peerId, cfg);
+    result = await pushTurnsToOv(ovSessionId, captureTurns, effectivePeer.peerId, cfg, {
+      blockTokens: cfg.commitTokenThreshold,
+      onBlock: async (block) => {
+        // The block is in the session: step the cursor past it before the next
+        // one goes out, so an abort here never resends it.
+        await saveState(sessionId, { ...state, capturedTurnCount: block.endIndex });
+        if (block.tokens < cfg.commitTokenThreshold) return;
+        const commitRes = await commitSession(fetchJSON, ovSessionId, { keep_recent_count: 0 });
+        if (commitRes.ok) {
+          blockCommits.committed = true;
+          blockCommits.count += 1;
+          blockCommits.traceId = commitRes.traceId || commitRes.result?.trace_id || "";
+        }
+        log("commit", {
+          ovSessionId,
+          ok: commitRes.ok,
+          trace_id: blockCommits.traceId || undefined,
+          pending: block.tokens,
+          block: true,
+        });
+      },
+    });
   } else if (isRetryableFailure(health)) {
     logError("health_check", "server unreachable or unhealthy; enqueuing capture");
     result = await enqueueTurnsToPending(ovSessionId, captureTurns, effectivePeer.peerId, cfg);
@@ -406,8 +477,9 @@ async function main({ cfg, input, cwd }) {
   // Client-driven commit (ported from openclaw-plugin/context-engine.ts:afterTurn).
   // OV's Session._auto_commit_threshold is not consumed by addMessage, so we
   // poll pending_tokens ourselves and commit when the threshold is crossed.
-  let committed = false;
-  let commitTraceId = "";
+  let committed = blockCommits.committed;
+  let commitTraceId = blockCommits.traceId;
+  let commitsThisRun = blockCommits.count;
   let pendingTokens = 0;
   let commitCount = 0;
   let totalMessageCount = 0;
@@ -419,9 +491,12 @@ async function main({ cfg, input, cwd }) {
     log("pending_tokens", { ovSessionId, pending: pendingTokens, threshold: cfg.commitTokenThreshold });
     if (pendingTokens >= cfg.commitTokenThreshold) {
       const commitRes = await commitSession(fetchJSON, ovSessionId, { keep_recent_count: 0 });
-      committed = commitRes.ok;
-      commitTraceId = commitRes.traceId || commitRes.result?.trace_id || "";
-      if (committed) commitCount += 1;
+      if (commitRes.ok) {
+        committed = true;
+        commitTraceId = commitRes.traceId || commitRes.result?.trace_id || "";
+        commitCount += 1;
+        commitsThisRun += 1;
+      }
       log("commit", {
         ovSessionId,
         ok: commitRes.ok,
@@ -454,7 +529,7 @@ async function main({ cfg, input, cwd }) {
   if (committed) {
     const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD, UTC
     const prior = readJsonState("daily-stats.json") || {};
-    const archives = prior.date === today ? Number(prior.archives || 0) + 1 : 1;
+    const archives = prior.date === today ? Number(prior.archives || 0) + commitsThisRun : commitsThisRun;
     writeJsonState("daily-stats.json", { date: today, archives });
   }
 

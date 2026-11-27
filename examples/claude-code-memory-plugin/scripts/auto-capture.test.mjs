@@ -626,3 +626,118 @@ test("a subagent stopping again pushes and commits only its new turns", async ()
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a large increment is sent and committed in threshold-sized blocks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ov-cc-capture-blocks-"));
+  const transcriptPath = join(root, "transcript.jsonl");
+  const sessionId = "capture-blocks";
+  const batches = [];
+  const commits = [];
+  // Five turns of ~600 estimated tokens against a 1000 threshold cut into two
+  // full blocks of two turns and a short tail of one.
+  const lines = Array.from({ length: 5 }, (_, i) =>
+    JSON.stringify({ role: "user", content: `remember item ${i} ${"x".repeat(2400)}` }));
+
+  try {
+    await writeFile(transcriptPath, lines.join("\n"));
+    await withMockOpenViking(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/health") {
+        writeJson(res, { status: "ok", result: { healthy: true } });
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/messages/batch")) {
+        const body = await readRequestBody(req);
+        batches.push(body);
+        writeJson(res, { status: "ok", result: { added: body.messages.length } });
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/commit")) {
+        commits.push(await readRequestBody(req));
+        writeJson(res, { status: "ok", result: { status: "accepted" } });
+        return;
+      }
+      writeJson(res, {
+        status: "ok",
+        result: { message_count: 3, pending_tokens: 10, commit_count: 2 },
+      });
+    }, async (baseUrl) => {
+      const input = { session_id: sessionId, transcript_path: transcriptPath, cwd: root };
+      const env = { ...hookEnv(root, baseUrl), OPENVIKING_COMMIT_TOKEN_THRESHOLD: "1000" };
+      await runAutoCapture(input, env);
+      // Nothing new since: the cursor already stands past every block.
+      await runAutoCapture(input, env);
+    });
+
+    assert.deepEqual(batches.map((batch) => batch.messages.length), [2, 2, 1]);
+    assert.deepEqual(commits, [{ keep_recent_count: 0 }, { keep_recent_count: 0 }]);
+    const state = JSON.parse(
+      await readFile(join(root, "openviking-cc-capture-state", `${sessionId}.json`), "utf-8"),
+    );
+    assert.equal(state.capturedTurnCount, 5);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PreCompact and SessionEnd capture the unfinished turn before committing it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ov-cc-precompact-capture-"));
+  const transcriptPath = join(root, "transcript.jsonl");
+  const requests = [];
+
+  try {
+    await writeTranscript(transcriptPath);
+    await withMockOpenViking(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/health") {
+        writeJson(res, { status: "ok", result: { healthy: true } });
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/messages/batch")) {
+        const body = await readRequestBody(req);
+        requests.push({ path: url.pathname, count: body.messages.length });
+        writeJson(res, { status: "ok", result: { added: body.messages.length } });
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/commit")) {
+        requests.push({ path: url.pathname, body: await readRequestBody(req) });
+        writeJson(res, { status: "ok", result: { status: "accepted" } });
+        return;
+      }
+      writeJson(res, {
+        status: "ok",
+        result: { message_count: 0, pending_tokens: 0, commit_count: 0 },
+      });
+    }, async (baseUrl) => {
+      await runHook("pre-compact.mjs", {
+        session_id: "precompact-capture",
+        transcript_path: transcriptPath,
+        cwd: root,
+        hook_event_name: "PreCompact",
+        trigger: "auto",
+      }, hookEnv(root, baseUrl));
+      await runHook("session-end.mjs", {
+        session_id: "sessionend-capture",
+        transcript_path: transcriptPath,
+        cwd: root,
+        reason: "other",
+      }, hookEnv(root, baseUrl));
+    });
+
+    // The turn's messages go in first; the commit that follows archives them.
+    assert.deepEqual(requests, [
+      { path: "/api/v1/sessions/cc-precompact-capture/messages/batch", count: 2 },
+      { path: "/api/v1/sessions/cc-precompact-capture/commit", body: {} },
+      { path: "/api/v1/sessions/cc-sessionend-capture/messages/batch", count: 2 },
+      { path: "/api/v1/sessions/cc-sessionend-capture/commit", body: {} },
+    ]);
+    for (const sessionId of ["precompact-capture", "sessionend-capture"]) {
+      const state = JSON.parse(
+        await readFile(join(root, "openviking-cc-capture-state", `${sessionId}.json`), "utf-8"),
+      );
+      assert.equal(state.capturedTurnCount, 2);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

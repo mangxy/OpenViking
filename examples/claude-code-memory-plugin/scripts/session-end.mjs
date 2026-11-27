@@ -3,10 +3,12 @@
 /**
  * SessionEnd Hook for Claude Code.
  *
- * Fires when the CC session closes. We commit the persistent OV session so
- * the final turn's pending messages become an archive — without this hook,
- * the last window of messages would linger as pending until the next
- * Stop/PreCompact on a resumed session.
+ * Fires when the CC session closes. The final turn may have ended without its
+ * Stop hook (an interrupt, a forced quit), leaving its turns only in the
+ * transcript: capture them first, then commit the persistent OV session so
+ * the pending messages become an archive — without this hook, the final
+ * window of messages would linger as pending until the next Stop/PreCompact
+ * on a resumed session.
  */
 
 import { isPluginEnabled, loadConfig } from "./config.mjs";
@@ -19,6 +21,7 @@ import {
   makeFetchJSON,
 } from "./lib/ov-session.mjs";
 import { maybeDetach, readHookStdin } from "./lib/async-writer.mjs";
+import { captureNow } from "./lib/capture-now.mjs";
 import { runHookStage } from "./shared/agent-hook-runtime.mjs";
 
 if (!isPluginEnabled()) {
@@ -52,7 +55,7 @@ async function main() {
     gates: { enabled: (cfg) => cfg.autoCapture },
     envelope: approve,
     onSkip: (reason) => log("skip", { reason }),
-  }, async ({ sessionId }) => {
+  }, async ({ sessionId, input }) => {
     if (!sessionId) {
       log("skip", { reason: "no session_id" });
       return;
@@ -69,6 +72,9 @@ async function main() {
       logError("health_check", `non-retryable status ${health.status || "unknown"}`);
       return;
     }
+
+    const captured = await captureNow(input);
+    log("capture", { ovSessionId, captured: Boolean(captured?.systemMessage) });
 
     const res = await commitSession(fetchJSON, ovSessionId);
     log("commit", {

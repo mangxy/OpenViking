@@ -69,7 +69,7 @@
           {
             "type": "command",
             "command": "node ${CLAUDE_PLUGIN_ROOT}/scripts/pre-compact.mjs",
-            "timeout": 30
+            "timeout": 120
           }
         ]
       }
