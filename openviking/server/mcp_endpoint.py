@@ -657,6 +657,7 @@ _MCP_CONTEXT_ONLY_ALIASES = {
 }
 
 
+# mengxy-patch: search 工具 docstring 注明 list 模式拒收 context 专属参数（detail 等），见 docstring 末段
 @_mcp_error_results()
 @mcp.tool(annotations=_DESTRUCTIVE_TOOL_ANNOTATIONS)
 async def search(
@@ -693,6 +694,12 @@ async def search(
     detail tiers, cross-turn deduplication, peer scoping, and optional rewriting.
     ``target_uri`` is only supported in list mode. ``read_content`` only expands
     stored content; use ``read`` explicitly to execute a Live Context node.
+    In ``mode="list"`` leave the context-only arguments at their defaults
+    (``query_expansion``, ``max_tokens``, ``quotas``, ``purpose``, ``detail``,
+    ``detail_by_category``, ``dedup_turns``, ``exclude_uris``, ``peer_scope``,
+    ``other_peer_penalty``, ``other_peer_penalties``, ``rewrite``,
+    ``rewrite_max_bullets``): passing any of them without ``mode="context"``
+    fails with INVALID_ARGUMENT.
     """
     try:
         validate_event_time_decay_request(events_time_decay_protection)
