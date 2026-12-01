@@ -1,27 +1,26 @@
-import { ModulePlaceholder } from '../shared/module-placeholder.js';
+import { withMonitoring } from '../../shared/monitoring/with-monitoring.js';
+import { NotificationScope } from '../../shared/feedback/notification-scope.js';
+import { useRenderErrors } from './labels.js';
+import { ErrorBoundary } from '../../shared/error-boundary/error-boundary.js';
+import { TaskTrackingProvider } from '../../shared/task-tracking/context.js';
 import type { ConsoleProps } from './types.js';
+import { ConsoleView } from './console-view.js';
 
-export type {
-  ConsoleLabels,
-  ConsoleMode,
-  ConsoleProps,
-  ConsoleSlots,
-} from './types.js';
-
-/**
- * 占位组件：只渲染模块名与占位文案，其余 props 已定型但尚未消费。真实实现
- * 随模块 Hook 与组合视图迁入。
- * Placeholder: renders the module name and placeholder copy only. The remaining
- * props are settled but not consumed yet; the real implementation arrives with
- * the module Hook and composite view.
- */
-export function Console({ className, style, labels }: ConsoleProps) {
+function ConsoleMonitoredView(props: ConsoleProps) {
   return (
-    <ModulePlaceholder
-      className={className}
-      style={style}
-      name="Console"
-      labels={{ title: labels?.conversation }}
-    />
+    <ErrorBoundary
+      fallback={props.slots?.errorFallback}
+      message={useRenderErrors(props.locale).console}
+      locale={props.locale}
+      resetKeys={[props.scopeKey]}
+    >
+      <TaskTrackingProvider service={props.taskService}>
+        <NotificationScope locale={props.locale} isolateRequests>
+          <ConsoleView {...props} />
+        </NotificationScope>
+      </TaskTrackingProvider>
+    </ErrorBoundary>
   );
 }
+
+export const Console = withMonitoring(ConsoleMonitoredView, 'Console');

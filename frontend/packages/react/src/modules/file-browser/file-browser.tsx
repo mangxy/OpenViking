@@ -1,26 +1,32 @@
-import { ModulePlaceholder } from '../shared/module-placeholder.js';
-import type { FileBrowserProps } from './types.js';
-
-export type {
-  FileBrowserLabels,
+import { withMonitoring } from '../../shared/monitoring/with-monitoring.js';
+import { NotificationScope } from '../../shared/feedback/notification-scope.js';
+import { useRenderErrors } from './file-browser-labels.js';
+import { forwardRef } from 'react';
+import { ErrorBoundary } from '../../shared/error-boundary/error-boundary.js';
+import { FileBrowserContent } from './file-browser-content.js';
+import type {
+  FileBrowserComponent,
+  FileBrowserHandle,
   FileBrowserProps,
-  FileBrowserSlots,
 } from './types.js';
 
-/**
- * 占位组件：只渲染模块名与占位文案，其余 props 已定型但尚未消费。真实实现
- * 随模块 Hook 与组合视图迁入。
- * Placeholder: renders the module name and placeholder copy only. The remaining
- * props are settled but not consumed yet; the real implementation arrives with
- * the module Hook and composite view.
- */
-export function FileBrowser({ className, style, labels }: FileBrowserProps) {
+const FileBrowserView: FileBrowserComponent = forwardRef<
+  FileBrowserHandle,
+  FileBrowserProps
+>(function FileBrowser(props, ref) {
+  const { slots, ...contentProps } = props;
   return (
-    <ModulePlaceholder
-      className={className}
-      style={style}
-      name="File browser"
-      labels={{ title: labels?.title }}
-    />
+    <ErrorBoundary
+      fallback={slots?.errorFallback}
+      message={useRenderErrors(props.locale).browser}
+      locale={props.locale}
+      resetKeys={[props.rootUri, props.uri]}
+    >
+      <NotificationScope locale={props.locale} isolateRequests>
+        <FileBrowserContent {...contentProps} ref={ref} />
+      </NotificationScope>
+    </ErrorBoundary>
   );
-}
+});
+
+export const FileBrowser = withMonitoring(FileBrowserView, 'FileBrowser');

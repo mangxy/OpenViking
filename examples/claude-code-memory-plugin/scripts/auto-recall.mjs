@@ -32,13 +32,13 @@ function output(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-function approve(msg, systemMessage) {
+function approve({ block, error } = {}) {
   const out = { decision: "approve" };
-  if (msg) {
-    out.hookSpecificOutput = { hookEventName: "UserPromptSubmit", additionalContext: msg };
-    // mengxy-patch 刀5: optional one-line toast so the user sees the recall.
-    if (systemMessage) out.systemMessage = systemMessage;
-  }
+  if (block) out.hookSpecificOutput = { hookEventName: "UserPromptSubmit", additionalContext: block };
+  // mengxy-patch 刀5: optional one-line toast so the user sees the recall. It
+  // shares systemMessage with an error, and the error is the one to show.
+  const systemMessage = error || toastMsg;
+  if (systemMessage) out.systemMessage = systemMessage;
   output(out);
 }
 
@@ -78,7 +78,7 @@ let toastMsg = null;
 runHookStage({
   loadConfig,
   gates: { enabled: (cfg) => cfg.autoRecall },
-  envelope: (msg) => approve(msg, toastMsg),
+  envelope: approve,
   onSkip: (reason, { cfg, sessionId }) => {
     log("skip", { reason });
     if (cfg.enabled !== false) writeRecallState({ count: 0, reason, cc_session_id: sessionId });
@@ -133,7 +133,7 @@ runHookStage({
   if (!recalled.block) {
     log("skip", { reason: recalled.stage });
     writeRecallState({ count: 0, reason: recalled.stage, cc_session_id: sessionId });
-    return;
+    return recalled;
   }
 
   // A server-assembled block is one rendered unit whatever it holds, so the
@@ -152,5 +152,5 @@ runHookStage({
   });
   // mengxy-patch 刀5: toast with the same count the statusline shows.
   toastMsg = cfg.toast ? `OpenViking recall: ${recalledCount} memories` : null;
-  return recalled.block;
+  return recalled;
 }).catch((err) => { logError("uncaught", err); approve(); });
