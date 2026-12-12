@@ -17,6 +17,23 @@ import { archiveBlock, contextBlock, profileBlock } from "./start.mjs";
 
 const DUPLICATE_PROMPT_MS = 500;
 
+// mengxy-patch 刀5: the recall toast counts the memories the block cites. A
+// server-assembled block is one rendered unit whatever it holds (its
+// `contentCount` is 1), so its count is one per <memory> element — what the
+// usage footer counts — or for a digest the distinct URIs its lines name, as
+// the claude-code host's statusline snapshot does.
+const RECALLED_URI = /viking:\/\/[^\s<>"')\]]+/g;
+
+function recalledCount(recall, block) {
+  if (recall.stage !== "server_assembled") {
+    return (Number(recall.contentCount) || 0) + (Number(recall.hintCount) || 0);
+  }
+  // The URIs are counted outside the elements, where one with a space in it
+  // is cut at the space — the elements are what keep two of those apart.
+  return (block.match(/<memory\s/g) || []).length
+    || new Set(block.match(RECALLED_URI) || []).size;
+}
+
 export async function promptSubmit(ctx) {
   const { host, read, logError } = ctx;
   const prompt = read.prompt || "";
@@ -67,7 +84,7 @@ export async function promptSubmit(ctx) {
       // mengxy-patch 刀5: "OpenViking recall: N memories" next to the injection.
       // Opt-out via OPENVIKING_TOAST=0; a failed recall shows its error instead.
       if (ctx.cfg.toast && recallBlock) {
-        recallToast = recall.error || `OpenViking recall: ${Number(recall.contentCount) || 0} memories`;
+        recallToast = recall.error || `OpenViking recall: ${recalledCount(recall, recallBlock)} memories`;
       }
     }
     if (recallBlock) parts.push(recallBlock);
