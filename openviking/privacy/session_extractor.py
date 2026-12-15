@@ -319,6 +319,7 @@ class _SessionExtraction(_PayloadTransformer):
         return super().transform_part(replace(part))
 
     def get_reference(self, value: str) -> str:
+        # mengxy-patch: 入库护栏(2026-10-27 fork 99fa22917，0.5.5 重打，0.5.7 以上游为底重贴) — 无字母数字的短串不占位
         # 原生提取器偶尔把 JSON 语法/工具输出碎片当秘密（如 ",\n        "）。
         # 这类无字母数字的值入库后会进入全局子串替换表，摧毁落盘 JSON
         # （2026-10-27 案：vault 值 ",\n        " 毒化所有 memory_diff.json），
